@@ -1,7 +1,7 @@
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
-import { visit } from "unist-util-visit";
+import { SKIP, visit } from "unist-util-visit";
 import { stripEmoji } from "./emoji.ts";
 import { slugifyPath } from "./slug.ts";
 import { resolveTarget, type ResolvedTarget } from "./targets.ts";
@@ -13,7 +13,7 @@ import { resolveTarget, type ResolvedTarget } from "./targets.ts";
  * otherwise an improvement to this file would only reach a list on the day its
  * author happens to edit it.
  */
-export const PARSER_VERSION = 7;
+export const PARSER_VERSION = 8;
 
 export type ParsedItem = {
   /** what the entry points at, and who owns it; see lib/targets.ts */
@@ -213,27 +213,85 @@ function resolveTableRow(
  * [Rust](...)" is a category that happens to link something), and only when a
  * blockquote follows it, which is the description and the note. That second
  * condition is what separates an entry from a category: awesome-privacy's
- * "#### [GNU/Linux](...)", awesome-ai-agents' "## [Adala](...)" and
- * awesome-capacitor's "## [Capgo plugins](...)" are linked headings with
- * entries or sub-headings under them, and all three open on a plain paragraph.
- * It costs awesome-vscode the thirty or so headings it follows with a
- * paragraph instead, which stay unread.
+ * "#### [GNU/Linux](...)" and awesome-capacitor's "## [Capgo plugins](...)"
+ * are linked headings with entries or sub-headings under them, and both open
+ * on a plain paragraph. It costs awesome-vscode the thirty or so headings it
+ * follows with a paragraph instead, which stay unread.
+ *
+ * The one plain paragraph that does make an entry is the one a `<details>`
+ * block follows. awesome-ai-agents writes all of its 215 projects as
+ * "## [Adala](...)", a one-line description, then a collapsed block of
+ * "### Category", "### Description" and "### Links" whose links are the
+ * project's own Discord and Twitter. Read as a category, that list was 227
+ * sections of "Adala > Links" filled with chat invites. Such an entry is
+ * `owning`: everything under it up to the next heading as shallow is its
+ * detail, not the list's.
  */
+/**
+ * The repository an owning heading's detail names as its source: AgentGPT is
+ * "## [AgentGPT](agentgpt.reworkd.ai)" with "- [GitHub](github.com/reworkd/AgentGPT)"
+ * under "### Links". The same rule as a trailing "([Source Code](...))" in
+ * `resolveEntry`: only a link that announces itself as the source counts.
+ */
+function detailSource(
+  siblings: Node[],
+  from: number,
+  depth: number,
+  definitions: Map<string, string>,
+): ResolvedTarget | undefined {
+  for (const node of siblings.slice(from)) {
+    if (node.type === "heading" && (node.depth ?? 1) <= depth) return undefined;
+    for (const link of collectLinks(node)) {
+      const url =
+        link.url ??
+        (link.identifier ? definitions.get(link.identifier) : undefined);
+      const target = url ? resolveTarget(url) : undefined;
+      if (
+        target?.kind === "github" &&
+        SOURCE_LINK_TEXT.test(toText(link).trim())
+      )
+        return target;
+    }
+  }
+  return undefined;
+}
+
+/** "## [Adala](...)": the heading's whole text is its one link */
+function isLinkHeading(heading: Node): boolean {
+  const links = collectLinks(heading);
+  if (links.length !== 1) return false;
+  const text = toText(heading).trim();
+  return text !== "" && text === toText(links[0]!).trim();
+}
+
+function ownsDetails(
+  heading: Node,
+  next: Node | undefined,
+  afterNext: Node | undefined,
+): boolean {
+  return (
+    isLinkHeading(heading) &&
+    next?.type === "paragraph" &&
+    afterNext?.type === "html" &&
+    /^<details\b/i.test(afterNext.value ?? "")
+  );
+}
+
 function resolveHeading(
   heading: Node,
   next: Node | undefined,
+  afterNext: Node | undefined,
   definitions: Map<string, string>,
 ): Entry | undefined {
-  const links = collectLinks(heading);
-  if (links.length !== 1) return undefined;
-  const text = toText(heading).trim();
-  if (!text || text !== toText(links[0]!).trim()) return undefined;
-
-  if (next?.type !== "blockquote") return undefined;
+  const owning = ownsDetails(heading, next, afterNext);
+  if (!owning && (next?.type !== "blockquote" || !isLinkHeading(heading)))
+    return undefined;
 
   const entry = resolveEntry(heading, definitions);
   if (!entry) return undefined;
-  const prose = next.children?.find((c) => c.type === "paragraph");
+  const prose = owning
+    ? next
+    : next?.children?.find((c) => c.type === "paragraph");
   return {
     target: entry.target,
     title: titleOf(entry.display),
@@ -366,32 +424,58 @@ export function parseAwesomeReadme(
   let position = 0;
   /** whether the "# Awesome Rust" at the top has gone by yet */
   let titled = false;
+  /** depth of the entry heading whose detail is being walked; see resolveHeading */
+  let owner: number | undefined;
 
   visit(tree, (node: Node, index, parent: Node | undefined) => {
     let resolved: Entry | undefined;
     if (node.type === "heading") {
       const depth = node.depth ?? 1;
+      if (owner !== undefined && depth > owner) return SKIP;
+      owner = undefined;
       for (const known of [...headings.keys()]) {
         if (known >= depth) headings.delete(known);
       }
       // an entry that is a heading still closes the sections deeper than it,
       // but is not one itself: the bullets after it belong to the category
-      resolved = resolveHeading(
-        node,
-        index === undefined ? undefined : parent?.children?.[index + 1],
-        definitions,
-      );
+      const next =
+        index === undefined ? undefined : parent?.children?.[index + 1];
+      const afterNext =
+        index === undefined ? undefined : parent?.children?.[index + 2];
+      resolved = resolveHeading(node, next, afterNext, definitions);
+      // a heading of that shape owns its detail even when its link names
+      // nothing we can resolve ("## [Artisian AI](github.com/Artisan-AI)", an
+      // organisation): it is a dropped entry, never a category
+      if (ownsDetails(node, next, afterNext)) {
+        owner = depth;
+        if (!resolved) return;
+        if (resolved.target.kind !== "github") {
+          const source = detailSource(
+            parent!.children!,
+            index! + 1,
+            depth,
+            definitions,
+          );
+          if (source) resolved = { ...resolved, target: source };
+        }
+      }
       if (!resolved) {
         const text = toText(node).trim();
-        // the first h1 is the list's own title and never part of a path
+        // an h1 that opens the file is the list's own title and never part of
+        // a path. One that some other heading precedes is a category:
+        // awesome-ai-agents has no title and opens on "## Have anything to
+        // add?", and its first h1 is "# Open-source projects"
         const title = depth === 1 && !titled;
-        if (depth === 1) titled = true;
+        titled = true;
         if (text && !title && !NAVIGATION_HEADING.test(text)) {
           headings.set(depth, text);
         }
         return;
       }
     } else {
+      // only top level nodes can sit under an owning heading, and skipping
+      // one skips its children with it
+      if (owner !== undefined && parent?.type === "root") return SKIP;
       resolved = resolveNode(node, definitions);
     }
     if (!resolved) return;
